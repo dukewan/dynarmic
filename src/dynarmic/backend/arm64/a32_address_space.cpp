@@ -115,6 +115,22 @@ static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_
     return target;
 }
 
+/// Where an exclusive access can be made without asking the callbacks: in a page the page table
+/// has a pointer for (the callbacks do no more there than this), with every emulated processor on
+/// this host thread. Null where they have to be asked.
+template<typename T>
+static T* DirectExclusiveAddress(const A32::UserConfig& conf, A32::VAddr vaddr) {
+    if (conf.page_table == nullptr || conf.absolute_offset_page_table || conf.page_table_pointer_mask_bits != 0
+        || vaddr % sizeof(T) != 0 || !conf.global_monitor->IsSingleHostThread()) {
+        return nullptr;
+    }
+    u8* const page = (*conf.page_table)[vaddr >> A32::UserConfig::PAGE_BITS];
+    if (page == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<T*>(page + vaddr % (1 << A32::UserConfig::PAGE_BITS));
+}
+
 template<auto callback, typename T>
 static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf) {
     using namespace oaknut::util;
@@ -122,6 +138,11 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const 
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr) -> T {
+        if (const T* const direct = DirectExclusiveAddress<T>(conf, vaddr)) {
+            const T value = *static_cast<const volatile T*>(direct);
+            conf.global_monitor->MarkOnHostThread<T>(conf.processor_id, vaddr, value);
+            return value;
+        }
         return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
             return (conf.callbacks->*callback)(vaddr);
         });
@@ -184,13 +205,24 @@ static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this
     return target;
 }
 
+/// In what the function of an exclusive write returns: see A32JitState::WaitsInPlace
+static constexpr u32 TIME_IS_UP = 2;
+
 template<auto callback, typename T>
 static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf) {
     using namespace oaknut::util;
 
     oaknut::Label l_addr, l_this;
 
-    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, T value) -> u32 {
+    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, T value, A32JitState& state) -> u32 {
+        if (T* const direct = DirectExclusiveAddress<T>(conf, vaddr)) {
+            T expected;
+            if (!conf.global_monitor->ClaimOnHostThread<T>(conf.processor_id, vaddr, expected)) {
+                return 1;
+            }
+            const u32 failed = __atomic_compare_exchange_n(direct, &expected, value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : 1;
+            return failed | (failed == 0 && state.WaitsInPlace(vaddr, expected, value) ? TIME_IS_UP : 0);
+        }
         return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
                                                             [&](T expected) -> bool {
                                                                 return (conf.callbacks->*callback)(vaddr, value, expected);
@@ -199,10 +231,23 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
                  : 1;
     };
 
+    oaknut::Label done;
+
     void* target = code.xptr<void*>();
+    code.STR(X30, SP, PRE_INDEXED, -16);
     code.LDR(X0, l_this);
+    code.MOV(X3, Xstate);
     code.LDR(Xscratch0, l_addr);
-    code.BR(Xscratch0);
+    code.BLR(Xscratch0);
+    code.LDR(X30, SP, POST_INDEXED, 16);
+    code.TBZ(W0, 1, done);
+    // What the program waits for cannot come before the end of this run: the rest of the run's
+    // time is over, as if the program had gone on asking
+    code.AND(W0, W0, 1);
+    code.CMP(Xticks, 0);
+    code.CSEL(Xticks, XZR, Xticks, oaknut::Cond::GT);
+    code.l(done);
+    code.RET();
 
     code.align(8);
     code.l(l_this);
@@ -400,7 +445,13 @@ void A32AddressSpace::EmitPrelude() {
     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
     prelude_info.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
-    prelude_info.call_svc = EmitCallTrampoline<&A32::UserCallbacks::CallSVC>(code, conf.callbacks);
+    {
+        void* const call_svc = EmitCallTrampoline<&A32::UserCallbacks::CallSVC>(code, conf.callbacks);
+        // A loop that calls the kernel is not one that waits in place
+        prelude_info.call_svc = code.xptr<void*>();
+        code.STR(WZR, Xstate, offsetof(A32JitState, wait_matches));
+        code.B(call_svc);
+    }
     prelude_info.exception_raised = EmitCallTrampoline<&A32::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
     prelude_info.isb_raised = EmitCallTrampoline<&A32::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
     prelude_info.add_ticks = EmitCallTrampoline<&A32::UserCallbacks::AddTicks>(code, conf.callbacks);

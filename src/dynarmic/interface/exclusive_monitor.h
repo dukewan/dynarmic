@@ -67,6 +67,36 @@ public:
         return result;
     }
 
+    /// With all processors on one host thread, ReadAndMark and DoExclusiveOperation in two steps
+    /// that are inlined whole: a program that takes and gives back a lock all the time spends
+    /// most of it in these.
+    bool IsSingleHostThread() const {
+        return single_host_thread;
+    }
+
+    template<typename T>
+    void MarkOnHostThread(size_t processor_id, VAddr address, T value) {
+        exclusive_addresses[processor_id] = address & RESERVATION_GRANULE_MASK;
+        std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+    }
+
+    /// False where the processor has no exclusive access to the address. Otherwise no processor
+    /// has any more, and `expected` is what was read when it was marked.
+    template<typename T>
+    bool ClaimOnHostThread(size_t processor_id, VAddr address, T& expected) {
+        const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
+        if (exclusive_addresses[processor_id] != masked_address) {
+            return false;
+        }
+        for (VAddr& other_address : exclusive_addresses) {
+            if (other_address == masked_address) {
+                other_address = INVALID_EXCLUSIVE_ADDRESS;
+            }
+        }
+        std::memcpy(&expected, exclusive_values[processor_id].data(), sizeof(T));
+        return true;
+    }
+
     /// Unmark everything.
     void Clear();
     /// Unmark processor id
